@@ -874,6 +874,7 @@ pub(crate) fn escape_key_name(mods: KeyModifiers) -> &'static str {
 /// characters from the run-length-encoded rows_v2 data.
 struct PaneLeaf<'a> {
     inner: Rect,
+    node: &'a LayoutJson,
     rows_v2: &'a [RowRunsJson],
 }
 
@@ -1061,7 +1062,7 @@ pub(crate) fn popup_cursor_screen_pos_framed(
 fn collect_leaves<'a>(node: &'a LayoutJson, area: Rect, out: &mut Vec<PaneLeaf<'a>>) {
     match node {
         LayoutJson::Leaf { rows_v2, .. } => {
-            out.push(PaneLeaf { inner: area, rows_v2 });
+            out.push(PaneLeaf { inner: area, node, rows_v2 });
         }
         LayoutJson::Split { kind, sizes, children } => {
             let effective_sizes: Vec<u16> = if sizes.len() == children.len() {
@@ -1188,6 +1189,80 @@ pub(crate) fn view_first_row(src: &[crate::layout::RowRunsJson], dst_h: u16, cur
     }
 }
 
+/// The first row [`render_layout_json`] draws of a leaf in a view of `height`
+/// rows. Copy mode draws the active pane from its own cells, from the top.
+fn leaf_first_row(leaf: &LayoutJson, height: u16) -> u16 {
+    match leaf {
+        LayoutJson::Leaf { active, copy_mode, content, rows_v2, hide_cursor, cursor_row, .. } => {
+            if *copy_mode && *active && !content.is_empty() {
+                0
+            } else {
+                view_first_row(rows_v2, height, (*active && !*hide_cursor).then_some(*cursor_row))
+            }
+        }
+        LayoutJson::Split { .. } => 0,
+    }
+}
+
+/// Collect the first row drawn of each pane, by pane id, for [`pane_row`].
+fn collect_first_rows(
+    layout: &LayoutJson, area: Rect, border_status: &str, border_format: &str, out: &mut Vec<(usize, u16)>,
+) {
+    let mut leaves: Vec<PaneLeaf> = Vec::new();
+    collect_leaves(layout, area, &mut leaves);
+    for leaf in &leaves {
+        if let LayoutJson::Leaf { id, .. } = leaf.node {
+            let height = pane_content_inner(leaf.inner, border_status, border_format).height;
+            out.push((*id, leaf_first_row(leaf.node, height)));
+        }
+    }
+}
+
+/// The first row drawn of pane `pane_id` in the last frame.
+fn first_row_of(first_rows: &[(usize, u16)], pane_id: usize) -> i16 {
+    first_rows.iter().find(|(id, _)| *id == pane_id).map_or(0, |(_, first)| *first as i16)
+}
+
+/// The row of pane `pane_id` drawn on screen row `row`, its content being at
+/// `content`: every mouse row sent for a pane goes through this, or a client
+/// shorter than the pane names a row it does not show (#1214). A row above or
+/// below the content comes out above or below the rows shown.
+fn pane_row(first_rows: &[(usize, u16)], pane_id: usize, content: Rect, row: u16) -> i16 {
+    row as i16 - content.y as i16 + first_row_of(first_rows, pane_id)
+}
+
+/// A left drag, or its release, that is no gesture of the client's own: to the
+/// pane of the press, in its own cells as the press was (left of and above it
+/// count as its first column and first row shown). The server cannot work the
+/// pane's row out of a screen cell, as it does not know what a client smaller
+/// than the window shows. Without a press in a pane, the screen cell.
+fn press_event(
+    pressed: Option<(usize, Rect)>, first_rows: &[(usize, u16)], at: (u16, u16),
+    border_status: &str, border_format: &str, button: u8, up: bool,
+) -> Option<String> {
+    let (id, rect) = pressed?;
+    let content = pane_content_inner(rect, border_status, border_format);
+    let col = at.0.saturating_sub(crate::tree::cell_content(rect).x);
+    let row = pane_row(first_rows, id, content, at.1.max(content.y));
+    Some(format!("pane-mouse {} {} {} {} {}\n", id, button, col, row, if up { 'm' } else { 'M' }))
+}
+
+fn press_drag(
+    pressed: Option<(usize, Rect)>, first_rows: &[(usize, u16)], at: (u16, u16),
+    border_status: &str, border_format: &str,
+) -> String {
+    press_event(pressed, first_rows, at, border_status, border_format, 32, false)
+        .unwrap_or_else(|| format!("mouse-drag {} {}\n", at.0, at.1))
+}
+
+fn press_release(
+    pressed: Option<(usize, Rect)>, first_rows: &[(usize, u16)], at: (u16, u16),
+    border_status: &str, border_format: &str,
+) -> String {
+    press_event(pressed, first_rows, at, border_status, border_format, 0, true)
+        .unwrap_or_else(|| format!("mouse-up {} {}\n", at.0, at.1))
+}
+
 /// The active pane's cursor, and what [`view_first_row`] needs to place it.
 struct ActiveCursor<'a> {
     hidden: bool,
@@ -1290,6 +1365,14 @@ fn extract_selection_text(
 
     let mut leaves: Vec<PaneLeaf> = Vec::new();
     collect_leaves(layout, crate::tree::tiled_area(content_area), &mut leaves);
+    // Each pane's content on screen, and the pane row it starts with.
+    let views: Vec<(Rect, usize)> = leaves
+        .iter()
+        .map(|leaf| {
+            let inner = pane_content_inner(leaf.inner, border_status, border_format);
+            (inner, leaf_first_row(leaf.node, inner.height) as usize)
+        })
+        .collect();
 
     let mut result = String::new();
     let mut wrote_line = false;
@@ -1303,14 +1386,13 @@ fn extract_selection_text(
         let mut line = String::new();
         for col in col_start..=col_end {
             let mut ch = ' ';
-            for leaf in &leaves {
-                let inner = pane_content_inner(leaf.inner, border_status, border_format);
+            for (leaf, (inner, first)) in leaves.iter().zip(&views) {
                 if col >= inner.x
                     && col < inner.x + inner.width
                     && row >= inner.y
                     && row < inner.y + inner.height
                 {
-                    let local_row = (row - inner.y) as usize;
+                    let local_row = (row - inner.y) as usize + first;
                     let local_col = (col - inner.x) as usize;
                     if local_row < leaf.rows_v2.len() {
                         ch = char_at_col(&leaf.rows_v2[local_row].runs, local_col);
@@ -1709,7 +1791,8 @@ fn word_bounds_at(
     let leaf = leaves.iter().find(|l| l.inner == pane_rect)?;
     let content = pane_content_inner(leaf.inner, border_status, border_format);
 
-    let local_row = row.checked_sub(content.y)? as usize;
+    let first = leaf_first_row(leaf.node, content.height) as usize;
+    let local_row = row.checked_sub(content.y)? as usize + first;
     if local_row >= leaf.rows_v2.len() { return None; }
     let width = content.width as usize;
     let chars = row_chars(&leaf.rows_v2[local_row].runs, width);
@@ -2758,7 +2841,7 @@ pub fn render_layout_json(
             cursor_col,
             alternate_screen,
             wants_mouse: _,
-            hide_cursor,
+            hide_cursor: _,
             cursor_shape: _,
             cursor_colour: _,
             cursor_blink: _,
@@ -2803,11 +2886,7 @@ pub fn render_layout_json(
             let inner = pane_content_inner(area, border_status, border_format);
             // The pane's first row in this view, 0 unless the pane is larger.
             let use_full_cells = *copy_mode && *active && !content.is_empty();
-            let first_row = if use_full_cells {
-                0
-            } else {
-                view_first_row(rows_v2, inner.height, (*active && !*hide_cursor).then_some(*cursor_row))
-            };
+            let first_row = leaf_first_row(node, inner.height);
             let cursor_row = &cursor_row.saturating_sub(first_row);
             // ── Sixel: collect the visible part of each image for post-draw emit (#431) ──
             // Mirror FRAME_HYPERLINKS: push geometry+id during render, defer the
@@ -4932,7 +5011,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // pointer dwells at/past the pane's first or last row so the view keeps
     // scrolling without mouse movement (tmux drag-scroll parity).
     let mut copy_drag_pane: Option<(usize, Rect)> = None; // (pane_id, rect at drag start)
-    let mut copy_drag_last: Option<(i16, i16)> = None;    // last pane-relative (col, row) sent
+    let mut copy_drag_last: Option<(i16, i16)> = None;    // last (col, row) sent, the row counted from the view's top
     let mut copy_drag_repeat_at: Option<Instant> = None;  // next repeat due (armed only at an edge)
     const COPY_DRAG_REPEAT: Duration = Duration::from_millis(50);
     // mouse-drag-enter-copy-mode: a press recorded here turns into a
@@ -4959,6 +5038,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // pane-relative, drag handed to copy mode yet). The whole gesture then
     // goes through the key tables instead of the client selection.
     let mut pane_gesture: Option<(usize, Rect, char, char, (i16, i16), bool)> = None;
+    // The pane (and its rect) a left press went to, until the release: the
+    // drag and the release go to it too (see press_event).
+    let mut pressed_pane: Option<(usize, Rect)> = None;
     // A left press on a floating pane, until the release: in its content
     // (the float's id and the content's top-left on screen; the motion and
     // release go to it as pane-mouse) or on its border (raw mouse-drag and
@@ -4998,6 +5080,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     // (server-client.c returns KEYC_UNKNOWN when winlink_find_by_index fails).
     let mut client_window_indices: Vec<usize> = Vec::new();
     let mut client_pane_rects: Vec<(usize, Rect)> = Vec::new();
+    // The first row drawn of each pane in the last frame (see pane_row).
+    let mut client_first_rows: Vec<(usize, u16)> = Vec::new();
     // Per-pane live scrollback offset from the last dump (see view_offset).
     let mut client_pane_view_offsets: Vec<(usize, usize)> = Vec::new();
     let mut client_borders: Vec<(Vec<usize>, String, usize, u16, u16, Vec<u16>, Rect)> = Vec::new();
@@ -8571,6 +8655,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                         }
                         match me.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                pressed_pane = None;
                                 // Status bar tab click. Every status row is
                                 // hit-tested (#593) — tmux server-client.c
                                 // accepts y anywhere in [statusat,
@@ -8758,7 +8843,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
 
                                         if let Some(&(pane_id, pane_rect)) = routed {
                                             let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                            let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                            let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                             match down_route {
                                                 // The built-in press: focus, then the copy
                                                 // cursor (copy mode) or the program (if it
@@ -8782,9 +8868,11 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             rsel_dragged = false;
                                             selection_changed = true;
                                         } else if let Some(&(pane_id, pane_rect)) = clicked_pane {
+                                            pressed_pane = Some((pane_id, pane_rect));
                                             cmd_batch.push(format!("select-pane -t %{}\n", pane_id));
                                             let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                            let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                            let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
 
                                             if client_copy_mode {
                                                 deferred_left_click = None;
@@ -8994,7 +9082,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                     }) {
                                         let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                        let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                        let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                        let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                         match route3 {
                                             'U' => cmd_batch.push(format!("mouse-key {} %{} {} {} 2\n", name3, pane_id, rel_col, rel_row)),
                                             'F' => cmd_batch.push(format!("mouse-forward {} 2 {} {} M\n", pane_id, rel_col, rel_row)),
@@ -9007,7 +9096,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                     }) {
                                         let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                        let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                        let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                        let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                         cmd_batch.push(format!("pane-mouse {} 2 {} {} M\n",
                                             pane_id, rel_col, rel_row));
                                     }
@@ -9065,7 +9155,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                     cmd_batch.push(format!("pane-mouse {} 1 {} {} M\n",
                                         pane_id, rel_col, rel_row));
                                 } else {
@@ -9092,7 +9183,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 } else if let Some((pane_id, pane_rect, _down, drag_route, anchor, in_copy_drag)) = pane_gesture.as_mut() {
                                     let inner = pane_content_inner(*pane_rect, &client_border_status, &client_border_format);
                                     let rel_col = me.column as i16 - crate::tree::cell_content(*pane_rect).x as i16;
-                                    let rel_row = me.row as i16 - inner.y as i16;
+                                    let rel_row = pane_row(&client_first_rows, *pane_id, inner, me.row);
                                     match *drag_route {
                                         // The built-in drag: a copy-mode selection
                                         // (tmux MouseDrag1Pane -> copy-mode -M, or
@@ -9156,16 +9247,17 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         if let Some((pane_id, pane_rect)) = copy_drag_pane {
                                             let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
                                             let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let rel_row = me.row as i16 - inner.y as i16;
+                                            let view_row = me.row as i16 - inner.y as i16;
+                                            let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row);
                                             cmd_batch.push(format!("pane-mouse {} 32 {} {} M\n",
                                                 pane_id, rel_col, rel_row));
-                                            copy_drag_last = Some((rel_col, rel_row));
+                                            copy_drag_last = Some((rel_col, view_row));
                                             // Arm the repeat while the pointer dwells on/past
                                             // the pane's first or last row: the pre-flush tick
                                             // re-sends this drag every 50ms so the view keeps
                                             // scrolling without further mouse movement.
-                                            let at_edge = rel_row <= 0
-                                                || rel_row >= inner.height.saturating_sub(1) as i16;
+                                            let at_edge = view_row <= 0
+                                                || view_row >= inner.height.saturating_sub(1) as i16;
                                             copy_drag_repeat_at = if at_edge {
                                                 Some(Instant::now() + COPY_DRAG_REPEAT)
                                             } else {
@@ -9173,7 +9265,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             };
                                         }
                                     } else {
-                                        cmd_batch.push(format!("mouse-drag {} {}\n", me.column, me.row));
+                                        cmd_batch.push(press_drag(pressed_pane, &client_first_rows,
+                                            (me.column, me.row), &client_border_status, &client_border_format));
                                     }
                                 } else {
                                     if let Some(start) = rsel_start {
@@ -9203,9 +9296,10 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             });
                                         if let Some((pane_rect, pane_id, inner)) = handoff {
                                             let a_col = start.0 as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let a_row = start.1 as i16 - inner.y as i16;
+                                            let a_row = pane_row(&client_first_rows, pane_id, inner, start.1);
                                             let cur_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let cur_row = me.row as i16 - inner.y as i16;
+                                            let view_row = me.row as i16 - inner.y as i16;
+                                            let cur_row = pane_row(&client_first_rows, pane_id, inner, me.row);
                                             cmd_batch.push(format!("copy-drag-begin {} {} {} {} {}{}\n",
                                                 pane_id, a_col, a_row, cur_col, cur_row,
                                                 if rsel_block { " b" } else { "" }));
@@ -9219,7 +9313,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             // copy-mode path above.
                                             client_copy_mode = true;
                                             copy_drag_pane = Some((pane_id, pane_rect));
-                                            copy_drag_last = Some((cur_col, cur_row));
+                                            copy_drag_last = Some((cur_col, view_row));
                                             copy_drag_repeat_at = Some(Instant::now() + COPY_DRAG_REPEAT);
                                             rsel_start = None;
                                             rsel_end = None;
@@ -9272,7 +9366,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                 } else if let Some((pane_id, pane_rect, down_route, drag_route, _, in_copy_drag)) = pane_gesture.take() {
                                     let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = me.row as i16 - inner.y as i16;
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row);
                                     deferred_left_click = None;
                                     if in_copy_drag || (client_copy_mode && down_route == 'B') {
                                         // The end of a copy-mode drag: the server looks
@@ -9309,8 +9403,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         (me.column, me.row)
                                     };
                                     let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
-                                    let (a_col, a_row) = (start.0 as i16 - crate::tree::cell_content(pane_rect).x as i16, start.1 as i16 - inner.y as i16);
-                                    let (e_col, e_row) = (end.0 as i16 - crate::tree::cell_content(pane_rect).x as i16, end.1 as i16 - inner.y as i16);
+                                    let (a_col, a_row) = (start.0 as i16 - crate::tree::cell_content(pane_rect).x as i16, pane_row(&client_first_rows, pane_id, inner, start.1));
+                                    let (e_col, e_row) = (end.0 as i16 - crate::tree::cell_content(pane_rect).x as i16, pane_row(&client_first_rows, pane_id, inner, end.1));
                                     cmd_batch.push(format!("copy-drag-begin {} {} {} {} {}{}\n",
                                         pane_id, a_col, a_row, e_col, e_row, if rsel_block { " b" } else { "" }));
                                     cmd_batch.push(format!("pane-mouse {} 0 {} {} m\n", pane_id, e_col, e_row));
@@ -9398,9 +9492,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                                     (me.column as i16 - crate::tree::cell_content(*pane_rect).x as i16)
                                                         .max(0)
                                                         .min(pane_rect.width.saturating_sub(1) as i16),
-                                                    (me.row as i16 - inner.y as i16)
-                                                        .max(0)
-                                                        .min(inner.height.saturating_sub(1) as i16),
+                                                    pane_row(&client_first_rows, pane_id, inner,
+                                                        me.row.clamp(inner.y, inner.y + inner.height.saturating_sub(1))),
                                                 )
                                             })
                                             .unwrap_or((down_col, down_row));
@@ -9420,7 +9513,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         if let Some((pane_id, pane_rect)) = target {
                                             let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
                                             let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                            let rel_row = me.row as i16 - inner.y as i16;
+                                            let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row);
                                             // The gutter this pane is painted
                                             // with, from the same three inputs
                                             // the renderer uses.
@@ -9446,10 +9539,12 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             }
                                         }
                                     } else {
-                                        cmd_batch.push(format!("mouse-up {} {}\n", me.column, me.row));
+                                        cmd_batch.push(press_release(pressed_pane, &client_first_rows,
+                                            (me.column, me.row), &client_border_status, &client_border_format));
                                     }
                                 }
                                 // The drag gesture is over in every branch above.
+                                pressed_pane = None;
                                 copy_drag_pane = None;
                                 copy_mode_drag_pending = None;
                                 copy_drag_last = None;
@@ -9468,7 +9563,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                         r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                     }) {
                                         let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                        let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                        let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                        let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                         cmd_batch.push(format!("mouse-forward {} 2 {} {} m\n", pane_id, rel_col, rel_row));
                                     }
                                 }
@@ -9490,7 +9586,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                             let gutter = crate::copy_line_numbers::gutter_width(
                                                 client_copy_ln.0, client_copy_ln.1, inner.height as usize) as u16;
                                             for cmd in copy_release_commands(
-                                                pane_id, true, client_drawn_sel, (rc, rr), gutter, pane_rect.width,
+                                                pane_id, true, client_drawn_sel,
+                                                (rc, rr + first_row_of(&client_first_rows, pane_id)), gutter, pane_rect.width,
                                             ) {
                                                 cmd_batch.push(cmd);
                                             }
@@ -9533,7 +9630,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                     cmd_batch.push(format!("pane-mouse {} 35 {} {} M\n",
                                         pane_id, rel_col, rel_row));
                                 } else {
@@ -9557,7 +9655,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                     // The held modifiers travel as tmux's mouse mask so the server
                                     // can look up C-WheelUpPane and friends.
                                     cmd_batch.push(format!("pane-scroll {} up {} {} {}\n", pane_id, rel_col, rel_row,
@@ -9605,7 +9704,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                     cmd_batch.push(format!("pane-scroll {} down {} {} {}\n", pane_id, rel_col, rel_row,
                                         crate::mouse_keys::sgr_mod_bits(me.modifiers)));
                                 } else {
@@ -9651,7 +9751,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     r.contains(ratatui::layout::Position { x: me.column, y: me.row })
                                 }) {
                                     let rel_col = me.column as i16 - crate::tree::cell_content(pane_rect).x as i16;
-                                    let rel_row = (me.row as i16 - pane_content_inner(pane_rect, &client_border_status, &client_border_format).y as i16).max(0);
+                                    let inner = pane_content_inner(pane_rect, &client_border_status, &client_border_format);
+                                    let rel_row = pane_row(&client_first_rows, pane_id, inner, me.row.max(inner.y));
                                     let dir = if me.kind == MouseEventKind::ScrollRight { "right" } else { "left" };
                                     cmd_batch.push(format!("pane-hwheel {} {} {} {} {}\n", pane_id, dir, rel_col, rel_row,
                                         crate::mouse_keys::sgr_mod_bits(me.modifiers)));
@@ -9973,6 +10074,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 (copy_drag_pane, copy_drag_last, copy_drag_repeat_at)
             {
                 if Instant::now() >= due {
+                    let rr = rr + first_row_of(&client_first_rows, pane_id);
                     cmd_batch.push(format!("pane-mouse {} 32 {} {} M\n", pane_id, rc, rr));
                     copy_drag_repeat_at = Some(Instant::now() + COPY_DRAG_REPEAT);
                 }
@@ -10547,6 +10649,8 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             // Publish for the post-draw cursor and next frame's mouse handlers.
             client_border_status = border_status.to_string();
             client_border_format = border_format.to_string();
+            client_first_rows.clear();
+            collect_first_rows(&root, tiled_chunk, border_status, border_format, &mut client_first_rows);
             // O(N) per frame but pane counts are small in practice (typically < 20).
             let total_panes = if state.zoomed { 1 } else { root.count_leaves() };
             let bchars = crate::border_lines::border_chars(
@@ -13903,3 +14007,7 @@ mod tests_issue1065_pane_commands;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue1214_view_first_row.rs"]
 mod tests_issue1214_view_first_row;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue1214_mouse_rows.rs"]
+mod tests_issue1214_mouse_rows;
