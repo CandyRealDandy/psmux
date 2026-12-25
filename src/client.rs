@@ -1142,9 +1142,16 @@ pub(crate) fn downscale_rows_v2(
     dst_h: u16,
     _dst_w: u16,
 ) -> Vec<crate::layout::RowRunsJson> {
+    src[kept_rows(src, dst_h)].to_vec()
+}
+
+/// The rows of `src` that `downscale_rows_v2` keeps for a height of `dst_h`.
+/// The cursor is placed by the same range (`pane_cursor_on_screen`), so the two
+/// cannot disagree on how many rows were cut from the top.
+fn kept_rows(src: &[crate::layout::RowRunsJson], dst_h: u16) -> std::ops::Range<usize> {
     use crate::layout::RowRunsJson;
     if dst_h == 0 || src.is_empty() {
-        return Vec::new();
+        return 0..0;
     }
     // Find the last row that has any non-blank cell (with bg colour or
     // non-space text). Everything after that is empty filler from the
@@ -1165,9 +1172,28 @@ pub(crate) fn downscale_rows_v2(
     if last_used < src.len() {
         last_used += 1;
     }
-    let trimmed = &src[..last_used];
-    let start = trimmed.len().saturating_sub(dst_h as usize);
-    trimmed[start..].to_vec()
+    last_used.saturating_sub(dst_h as usize)..last_used
+}
+
+/// Where the active pane's cursor belongs on the screen, for a pane drawn in
+/// `inner` (the rect `pane_content_inner` gives).
+///
+/// With `window-size largest` a pane can be taller than this client. The
+/// renderer then keeps the bottom rows, so the cursor moves up by the rows that
+/// were cut from the top. `None` when its own row is one of those: nothing on
+/// this screen shows it (tmux turns the cursor off there too).
+pub(crate) fn pane_cursor_on_screen(root: &LayoutJson, inner: Rect, col: u16, row: u16) -> Option<(u16, u16)> {
+    fn active_rows(node: &LayoutJson) -> Option<&[crate::layout::RowRunsJson]> {
+        match node {
+            LayoutJson::Leaf { active, rows_v2, .. } => active.then_some(rows_v2.as_slice()),
+            LayoutJson::Split { children, .. } => children.iter().find_map(active_rows),
+        }
+    }
+    let cut = active_rows(root).map_or(0, |rows| kept_rows(rows, inner.height).start) as u16;
+    let row = row.checked_sub(cut)?;
+    let cy = inner.y + row.min(inner.height.saturating_sub(1));
+    let cx = inner.x + col.min(inner.width.saturating_sub(1));
+    Some((cx, cy))
 }
 
 /// Normalise a selection (start, end) into reading-order or block-mode bounds.
@@ -12088,9 +12114,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             } else if let (Some((cc, cr)), Some(outer)) = (post_draw_cursor, active_pane_area) {
                 // Content lives inside the border-label reservation; use the render's inner rect.
                 let inner = pane_content_inner(outer, &client_border_status, &client_border_format);
-                let cy = inner.y + cr.min(inner.height.saturating_sub(1));
-                let cx = inner.x + cc.min(inner.width.saturating_sub(1));
-                Some((cx, cy))
+                pane_cursor_on_screen(&root, inner, cc, cr)
             } else {
                 None
             };
@@ -12110,9 +12134,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             {
                 if let (Some((cc, cr)), Some(outer)) = (post_draw_park, active_pane_area) {
                     let inner = pane_content_inner(outer, &client_border_status, &client_border_format);
-                    let cy = inner.y + cr.min(inner.height.saturating_sub(1));
-                    let cx = inner.x + cc.min(inner.width.saturating_sub(1));
-                    terminal.backend_mut().park_cursor((cx, cy));
+                    if let Some(at) = pane_cursor_on_screen(&root, inner, cc, cr) {
+                        terminal.backend_mut().park_cursor(at);
+                    }
                 }
             }
             // DECSCUSR only when style actually changes (avoids blink
@@ -13733,6 +13757,10 @@ mod test_idle_wait_deadline;
 #[cfg(test)]
 #[path = "../tests-rs/test_pr1046_clock_overlay_clears_pane.rs"]
 mod test_pr1046_clock_overlay_clears_pane;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_cursor_row_shorter_client.rs"]
+mod test_cursor_row_shorter_client;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_zoom_cursor_rect.rs"]
